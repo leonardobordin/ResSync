@@ -1,19 +1,25 @@
-﻿using System.Runtime.InteropServices;
+using System.Runtime.InteropServices;
 
 namespace ResolutionManager.Services;
 
 /// <summary>
 /// Controls NVIDIA Digital Vibrance via nvapi64.dll.
-/// Uses the exact same function IDs and calling convention as vibranceGUI:
+/// Uses the same function IDs and calling convention as vibranceGUI:
 ///   LoadLibrary → GetProcAddress("nvapi_QueryInterface") → non-Ex DVC functions.
+///
+/// Monitor targeting is strict: a GDI device name (e.g. "\\.\DISPLAY2") is resolved to the
+/// NvAPI display handle of exactly that monitor. When the monitor cannot be resolved the call
+/// fails instead of falling back to "the first NVIDIA display", which used to apply the
+/// vibrance to the wrong monitor.
 /// </summary>
 internal static class NvApiService
 {
-    // ── NvAPI function IDs (same as vibranceGUI) ──────────────────────────────
+    // ── NvAPI function IDs ────────────────────────────────────────────────────
     private const uint FID_Initialize                       = 0x0150E828;
     private const uint FID_EnumNvidiaDisplayHandle          = 0x9ABDD40D;
     private const uint FID_GetAssociatedNvidiaDisplayHandle = 0x35C29134;
     private const uint FID_GetAssociatedNvidiaDisplayName   = 0x22A78B05;
+    private const uint FID_GetAssociatedDisplayOutputId     = 0xD995937E;
     private const uint FID_GetDVCInfo                       = 0x4085DE45;   // non-Ex
     private const uint FID_SetDVCLevel                      = 0x172409B4;   // non-Ex
 
@@ -48,6 +54,10 @@ internal static class NvApiService
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int Del_GetDisplayName(IntPtr handle, IntPtr nameBuf);
 
+    // NvAPI_GetAssociatedDisplayOutputId(NvDisplayHandle, NvU32* pOutputId)
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int Del_GetOutputId(IntPtr hDisp, out uint outputId);
+
     // NvAPI_GetDVCInfo(NvDisplayHandle, NvU32 outputId, NV_DISPLAY_DVC_INFO*)
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int Del_GetDVCInfo(IntPtr hDisp, uint outputId, ref NV_DISPLAY_DVC_INFO info);
@@ -64,6 +74,7 @@ internal static class NvApiService
     private static extern IntPtr GetProcAddress(IntPtr hModule, string lpProcName);
 
     // ── State ─────────────────────────────────────────────────────────────────
+    private static readonly object   Gate = new();
     private static bool              _initialized;
     private static bool              _available;
     private static string            _lastError = "Not initialized";
@@ -72,71 +83,88 @@ internal static class NvApiService
     private static Del_EnumDisplay?    _enumDisplay;
     private static Del_GetAssocHandle? _getAssocHandle;
     private static Del_GetDisplayName? _getDisplayName;
+    private static Del_GetOutputId?    _getOutputId;
     private static Del_GetDVCInfo?     _getDVC;
     private static Del_SetDVCLevel?    _setDVC;
+
+    /// <summary>A resolved NvAPI display plus the DVC info read from it.</summary>
+    private readonly record struct DvcTarget(IntPtr Handle, uint OutputId, NV_DISPLAY_DVC_INFO Info);
 
     // ── Public API ────────────────────────────────────────────────────────────
 
     public static bool IsAvailable
     {
-        get { if (!_initialized) { _available = Load(); _initialized = true; } return _available; }
+        get
+        {
+            lock (Gate)
+            {
+                if (!_initialized) { _available = Load(); _initialized = true; }
+                return _available;
+            }
+        }
     }
 
     public static string LastError => _lastError;
+
+    /// <summary>True when the NVIDIA driver controls the given GDI monitor (e.g. "\\.\DISPLAY2").</summary>
+    public static bool SupportsMonitor(string? deviceName)
+    {
+        if (!IsAvailable) return false;
+        lock (Gate) return TryOpenTarget(deviceName, out _);
+    }
 
     public static bool SetVibrance(string? deviceName, int percent)
     {
         if (!IsAvailable) return false;
         percent = Math.Clamp(percent, 0, 100);
 
-        IntPtr hDisp = GetDisplayHandle(deviceName);
-        if (hDisp == IntPtr.Zero) { _lastError = "SetVibrance: display handle not found"; return false; }
+        lock (Gate)
+        {
+            if (!TryOpenTarget(deviceName, out DvcTarget t)) return false;
 
-        var info = new NV_DISPLAY_DVC_INFO { version = NV_DVC_INFO_VER };
-        int rc = _getDVC!(hDisp, 0u, ref info);
-        if (rc != NVAPI_OK) { _lastError = $"GetDVCInfo returned {rc}"; return false; }
+            int targetLevel = t.Info.minLevel + (int)Math.Round((t.Info.maxLevel - t.Info.minLevel) * (percent / 100.0));
+            int rc = _setDVC!(t.Handle, t.OutputId, targetLevel);
+            if (rc != NVAPI_OK) { _lastError = $"SetDVCLevel returned {rc} (level={targetLevel}, monitor={deviceName})"; return false; }
 
-        int targetLevel = info.minLevel + (int)Math.Round((info.maxLevel - info.minLevel) * (percent / 100.0));
-        rc = _setDVC!(hDisp, 0u, targetLevel);
-        if (rc != NVAPI_OK) { _lastError = $"SetDVCLevel returned {rc} (level={targetLevel})"; return false; }
-
-        _lastError = $"OK level={targetLevel} (range {info.minLevel}..{info.maxLevel})";
-        return true;
+            _lastError = $"OK monitor={deviceName ?? "<first>"} level={targetLevel} (range {t.Info.minLevel}..{t.Info.maxLevel})";
+            return true;
+        }
     }
 
     public static bool RestoreToLevel(string? deviceName, int rawLevel)
     {
         if (!IsAvailable) return false;
-        IntPtr hDisp = GetDisplayHandle(deviceName);
-        if (hDisp == IntPtr.Zero) return false;
-        var info = new NV_DISPLAY_DVC_INFO { version = NV_DVC_INFO_VER };
-        if (_getDVC!(hDisp, 0u, ref info) != NVAPI_OK) return false;
-        int clamped = Math.Clamp(rawLevel, info.minLevel, info.maxLevel);
-        return _setDVC!(hDisp, 0u, clamped) == NVAPI_OK;
+
+        lock (Gate)
+        {
+            if (!TryOpenTarget(deviceName, out DvcTarget t)) return false;
+            int clamped = Math.Clamp(rawLevel, t.Info.minLevel, t.Info.maxLevel);
+            int rc = _setDVC!(t.Handle, t.OutputId, clamped);
+            if (rc != NVAPI_OK) { _lastError = $"SetDVCLevel returned {rc} (restore level={clamped}, monitor={deviceName})"; return false; }
+            return true;
+        }
     }
 
     public static int GetCurrentLevel(string? deviceName)
     {
         if (!IsAvailable) return int.MinValue;
-        IntPtr hDisp = GetDisplayHandle(deviceName);
-        if (hDisp == IntPtr.Zero) return int.MinValue;
-        var info = new NV_DISPLAY_DVC_INFO { version = NV_DVC_INFO_VER };
-        return _getDVC!(hDisp, 0u, ref info) == NVAPI_OK ? info.currentLevel : int.MinValue;
+        lock (Gate) return TryOpenTarget(deviceName, out DvcTarget t) ? t.Info.currentLevel : int.MinValue;
     }
 
     public static int GetCurrentPercent(string? deviceName)
     {
         if (!IsAvailable) return int.MinValue;
-        IntPtr hDisp = GetDisplayHandle(deviceName);
-        if (hDisp == IntPtr.Zero) return int.MinValue;
-        var info = new NV_DISPLAY_DVC_INFO { version = NV_DVC_INFO_VER };
-        if (_getDVC!(hDisp, 0u, ref info) != NVAPI_OK) return int.MinValue;
 
-        int range = info.maxLevel - info.minLevel;
-        if (range <= 0) return 0;
+        lock (Gate)
+        {
+            if (!TryOpenTarget(deviceName, out DvcTarget t)) return int.MinValue;
 
-        double percent = (info.currentLevel - info.minLevel) * 100.0 / range;
-        return (int)Math.Round(Math.Clamp(percent, 0.0, 100.0));
+            int range = t.Info.maxLevel - t.Info.minLevel;
+            if (range <= 0) return 0;
+
+            double percent = (t.Info.currentLevel - t.Info.minLevel) * 100.0 / range;
+            return (int)Math.Round(Math.Clamp(percent, 0.0, 100.0));
+        }
     }
 
     // ── Loader ────────────────────────────────────────────────────────────────
@@ -176,6 +204,7 @@ internal static class NvApiService
             _getAssocHandle = GetFn<Del_GetAssocHandle>(FID_GetAssociatedNvidiaDisplayHandle);
             _enumDisplay    = GetFn<Del_EnumDisplay>(FID_EnumNvidiaDisplayHandle);
             _getDisplayName = GetFn<Del_GetDisplayName>(FID_GetAssociatedNvidiaDisplayName);
+            _getOutputId    = GetFn<Del_GetOutputId>(FID_GetAssociatedDisplayOutputId);
             _getDVC         = GetFn<Del_GetDVCInfo>(FID_GetDVCInfo);
             _setDVC         = GetFn<Del_SetDVCLevel>(FID_SetDVCLevel);
 
@@ -202,49 +231,92 @@ internal static class NvApiService
         catch { return null; }
     }
 
-    // ── Handle lookup ──────────────────────────────────────────────────────────
+    // ── Target lookup ─────────────────────────────────────────────────────────
 
+    /// <summary>
+    /// Resolves the monitor and reads its DVC info. The output id reported by the driver for
+    /// that display is tried first, then 0 (what vibranceGUI uses) as a compatibility fallback.
+    /// </summary>
+    private static bool TryOpenTarget(string? deviceName, out DvcTarget target)
+    {
+        target = default;
+
+        IntPtr handle = GetDisplayHandle(deviceName);
+        if (handle == IntPtr.Zero)
+        {
+            _lastError = string.IsNullOrWhiteSpace(deviceName)
+                ? "No NVIDIA display found"
+                : $"Monitor {deviceName} is not driven by the NVIDIA GPU (no NvAPI display handle)";
+            return false;
+        }
+
+        var candidates = new List<uint>(2);
+        if (_getOutputId is not null
+            && _getOutputId(handle, out uint outputId) == NVAPI_OK
+            && outputId != 0)
+        {
+            candidates.Add(outputId);
+        }
+        candidates.Add(0u);
+
+        int lastRc = 0;
+        foreach (uint id in candidates)
+        {
+            var info = new NV_DISPLAY_DVC_INFO { version = NV_DVC_INFO_VER };
+            lastRc = _getDVC!(handle, id, ref info);
+            if (lastRc == NVAPI_OK)
+            {
+                target = new DvcTarget(handle, id, info);
+                return true;
+            }
+        }
+
+        _lastError = $"GetDVCInfo returned {lastRc} (monitor={deviceName ?? "<first>"})";
+        return false;
+    }
+
+    /// <summary>
+    /// Finds the NvAPI display handle for a GDI device name. With a device name the match
+    /// must be exact: there is deliberately no "use the first display" fallback.
+    /// Without a device name the first NVIDIA display is returned.
+    /// </summary>
     private static IntPtr GetDisplayHandle(string? deviceName)
     {
-        bool hasTgt = !string.IsNullOrWhiteSpace(deviceName);
+        bool hasTarget = !string.IsNullOrWhiteSpace(deviceName);
 
-        // Fast path: direct GDI name → NvAPI handle ("\\.\DISPLAY1" etc.)
-        if (hasTgt && _getAssocHandle is not null)
+        // Fast path: GDI name → NvAPI handle ("\\.\DISPLAY1" etc.)
+        if (hasTarget && _getAssocHandle is not null)
         {
             int rc = _getAssocHandle(deviceName!, out IntPtr h);
             if (rc == NVAPI_OK && h != IntPtr.Zero) return h;
         }
 
-        // Fallback: enumerate all NVIDIA display handles
         if (_enumDisplay is null) return IntPtr.Zero;
 
-        string? shortTarget = hasTgt
-            ? deviceName!.TrimStart('\\').Replace("\\", "").Replace(".", "").ToUpperInvariant()
-            : null;
+        string? shortTarget = hasTarget ? ShortenDisplayName(deviceName!) : null;
 
-        IntPtr firstHandle = IntPtr.Zero;
         for (uint i = 0; i < 64; i++)
         {
             if (_enumDisplay(i, out IntPtr h) != NVAPI_OK || h == IntPtr.Zero) break;
-            if (i == 0) firstHandle = h;
             if (shortTarget is null) return h;
 
-            if (_getDisplayName is not null)
+            if (_getDisplayName is null) continue;
+
+            IntPtr buf = Marshal.AllocHGlobal(64);
+            try
             {
-                IntPtr buf = Marshal.AllocHGlobal(64);
-                try
+                if (_getDisplayName(h, buf) == NVAPI_OK
+                    && ShortenDisplayName(Marshal.PtrToStringAnsi(buf) ?? string.Empty) == shortTarget)
                 {
-                    if (_getDisplayName(h, buf) == NVAPI_OK)
-                    {
-                        string nvName = Marshal.PtrToStringAnsi(buf) ?? "";
-                        string shortNv = nvName.TrimStart('\\').Replace("\\", "").Replace(".", "").ToUpperInvariant();
-                        if (shortNv == shortTarget) return h;
-                    }
+                    return h;
                 }
-                finally { Marshal.FreeHGlobal(buf); }
             }
+            finally { Marshal.FreeHGlobal(buf); }
         }
 
-        return firstHandle;
+        return IntPtr.Zero;
     }
+
+    private static string ShortenDisplayName(string name)
+        => name.TrimStart('\\').Replace("\\", "").Replace(".", "").ToUpperInvariant();
 }

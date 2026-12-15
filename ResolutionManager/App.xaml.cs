@@ -10,6 +10,7 @@ public partial class App
     private readonly IProcessMonitorService _monitorService;
     private readonly IDisplayService        _displayService;
     private readonly IUpdateService         _updateService;
+    private readonly IPowerPlanService      _powerPlanService;
     private System.Windows.Forms.NotifyIcon? _trayIcon;
     private Views.MainWindow? _mainWindow;
     private MainViewModel? _viewModel;
@@ -20,6 +21,7 @@ public partial class App
         _monitorService = new ProcessMonitorService();
         _displayService = new DisplayService();
         _updateService = new GitHubUpdateService();
+        _powerPlanService = new PowerPlanService();
 
         AppDomain.CurrentDomain.UnhandledException += (_, args) =>
         {
@@ -54,10 +56,19 @@ public partial class App
             base.OnStartup(e);
             AppLogger.Info("WPF base startup complete");
 
+            // The installer/updater (and Windows shutdown/logoff) ask a running ResSync to close
+            // through the session-ending message. Without this, MainWindow would veto the close to
+            // keep living in the tray and the installer could not replace the files.
+            SessionEnding += (_, args) =>
+            {
+                AppLogger.Info($"Session ending requested ({args.ReasonSessionEnding}); closing instead of hiding to tray");
+                _isExiting = true;
+            };
+
             var configService = new ConfigurationService();
             AppLogger.Info($"Config service ready. Path={configService.ConfigFilePath}");
 
-            _viewModel = new MainViewModel(_displayService, _monitorService, configService, _updateService);
+            _viewModel = new MainViewModel(_displayService, _monitorService, configService, _updateService, _powerPlanService);
             AppLogger.Info(
                 $"ViewModel ready. Profiles={_viewModel.Profiles.Count}, StartMinimized={_viewModel.StartMinimized}, MinimizeToTray={_viewModel.MinimizeToTray}");
 

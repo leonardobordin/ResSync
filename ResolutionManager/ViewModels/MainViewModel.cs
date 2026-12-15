@@ -17,10 +17,14 @@ public sealed class MainViewModel : BaseViewModel
     private readonly IProcessMonitorService _monitorSvc;
     private readonly IConfigurationService  _configSvc;
     private readonly IUpdateService         _updateSvc;
+    private readonly IPowerPlanService      _powerSvc;
     private AppConfiguration _config;
 
     // ─── Observable state ─────────────────────────────────────────────────────
     private ProfileViewModel? _selectedProfile;
+    private VibranceTargetOption? _selectedVibranceTarget;
+    private string _vibranceMonitorNotice = string.Empty;
+    private bool _powerApplied;
     private DisplayResolution? _selectedResolution;
     private DisplayResolution? _selectedExitResolution;
     private DisplayResolution? _currentResolution;
@@ -43,18 +47,23 @@ public sealed class MainViewModel : BaseViewModel
 
     private readonly record struct SaturationApplyResult(bool AnyApplied, string Message);
 
+    /// <summary>A monitor that Digital Vibrance / Extra Saturation is applied to.</summary>
+    private readonly record struct SaturationTarget(string DeviceName, string? StableId, string Label);
+
     // ─── Constructor ──────────────────────────────────────────────────────────
     public MainViewModel(
         IDisplayService displayService,
         IProcessMonitorService processMonitorService,
         IConfigurationService configurationService,
-        IUpdateService updateService)
+        IUpdateService updateService,
+        IPowerPlanService powerPlanService)
     {
         AppLogger.Info("MainViewModel constructor begin");
         _displaySvc = displayService;
         _monitorSvc = processMonitorService;
         _configSvc  = configurationService;
         _updateSvc  = updateService;
+        _powerSvc   = powerPlanService;
 
         _config = _configSvc.Load();
         _config.AppliedState ??= new AppliedDisplayState();
@@ -68,7 +77,7 @@ public sealed class MainViewModel : BaseViewModel
         _monitorExeAlwaysEnabled = _config.MonitorExeAlwaysEnabled;
         _checkForUpdatesOnStartup = _config.CheckForUpdatesOnStartup;
 
-        // Populate monitors
+        // Populate monitors and power plans
         RefreshMonitors();
         AppLogger.Info($"Monitors loaded. Count={Monitors.Count}");
 
@@ -77,6 +86,8 @@ public sealed class MainViewModel : BaseViewModel
             Profiles.Add(new ProfileViewModel(p));
         BackfillMonitorStableIds();
         AppLogger.Info($"Profiles loaded. Count={Profiles.Count}");
+        RefreshPowerPlans();
+        AppLogger.Info($"Power plans loaded. Count={OpenPowerPlans.Count - 1}");
 
         // Load available resolutions for primary monitor initially
         RefreshResolutions(null);
@@ -102,6 +113,10 @@ public sealed class MainViewModel : BaseViewModel
             () => SelectedProfile is not null && _resolutionApplied);
         RevertSaturationCommand = new RelayCommand(RevertSaturationOnly,
             () => SelectedProfile is not null && IsNvidiaAvailable && _saturationApplied);
+        ApplyPowerPlanCommand = new RelayCommand(ApplyPowerPlanOnly,
+            () => IsPowerPlanEditable);
+        RevertPowerPlanCommand = new RelayCommand(RevertPowerPlanOnly,
+            () => SelectedProfile is not null && _powerApplied);
         ToggleMonitorCommand = new RelayCommand(ToggleMonitor);
         RedetectMonitorsCommand = new RelayCommand(RedetectMonitors);
         SaveSettingsCommand  = new RelayCommand(SaveSettings);
@@ -125,6 +140,53 @@ public sealed class MainViewModel : BaseViewModel
     public ObservableCollection<DisplayResolution> AvailableResolutions { get; } = [];
     public ObservableCollection<DisplayMonitor>    Monitors             { get; } = [];
 
+    /// <summary>Entries of the "monitor affected by Digital Vibrance" picker.</summary>
+    public ObservableCollection<VibranceTargetOption> VibranceTargets   { get; } = [];
+
+    /// <summary>Power plans for the "when the app opens" picker (first entry = do not change).</summary>
+    public ObservableCollection<PowerPlan> OpenPowerPlans  { get; } = [];
+
+    /// <summary>Power plans for the "when the app closes" picker (first entry = restore previous).</summary>
+    public ObservableCollection<PowerPlan> ClosePowerPlans { get; } = [];
+
+    public VibranceTargetOption? SelectedVibranceTarget
+    {
+        get => _selectedVibranceTarget;
+        set
+        {
+            if (!Set(ref _selectedVibranceTarget, value)) return;
+            if (_suppressSelectionPersistence || value is null || SelectedProfile is null) return;
+
+            SelectedProfile.VibranceTargetMode = value.Mode;
+            if (value.Mode == VibranceTargetMode.Specific && value.Monitor is not null)
+            {
+                SelectedProfile.VibranceMonitorDeviceName = value.Monitor.DeviceName;
+                SelectedProfile.VibranceMonitorStableId =
+                    string.IsNullOrWhiteSpace(value.Monitor.StableId) ? null : value.Monitor.StableId;
+            }
+            else
+            {
+                SelectedProfile.VibranceMonitorDeviceName = null;
+                SelectedProfile.VibranceMonitorStableId = null;
+            }
+
+            UpdateVibranceNotice();
+        }
+    }
+
+    /// <summary>Explains why Digital Vibrance may not reach the selected monitor(s); empty when fine.</summary>
+    public string VibranceMonitorNotice
+    {
+        get => _vibranceMonitorNotice;
+        private set
+        {
+            if (Set(ref _vibranceMonitorNotice, value))
+                OnPropertyChanged(nameof(HasVibranceMonitorNotice));
+        }
+    }
+
+    public bool HasVibranceMonitorNotice => !string.IsNullOrWhiteSpace(_vibranceMonitorNotice);
+
     // ─── Bindable Properties ──────────────────────────────────────────────────
 
     public int SelectedTabIndex
@@ -146,7 +208,7 @@ public sealed class MainViewModel : BaseViewModel
             OnPropertyChanged(nameof(IsMonitorSelectionEditable));
 
             // Reset UI state, then detect whether this profile is already active.
-            SetAppliedState(resolutionApplied: false, saturationApplied: false);
+            SetAppliedState(resolutionApplied: false, saturationApplied: false, powerApplied: false);
             OnPropertyChanged(nameof(ShowVibranceWarning));
 
             // Sync monitor picker
@@ -160,6 +222,8 @@ public sealed class MainViewModel : BaseViewModel
                 {
                     UpdateProfileMonitorIdentity(value, monitor);
                 }
+
+                SyncVibranceTargetSelection();
 
                 // Refresh resolutions for the profile's chosen monitor
                 RefreshResolutions(monitor?.DeviceName);
@@ -266,7 +330,16 @@ public sealed class MainViewModel : BaseViewModel
 
     public bool IsSaturationVisible => IsNvidiaAvailable;
 
-    public bool IsMonitorSelectionEditable => SelectedProfile is not null && !IsApplied;
+    public bool IsMonitorSelectionEditable => SelectedProfile is not null && !_resolutionApplied && !_saturationApplied;
+
+    /// <summary>True when the profile has an "on open" power plan that is not active yet.</summary>
+    public bool IsPowerPlanEditable
+        => SelectedProfile is not null
+           && !_powerApplied
+           && !string.IsNullOrWhiteSpace(SelectedProfile.PowerPlanOnOpen);
+
+    /// <summary>The power plan pickers stay editable unless the plan is currently applied.</summary>
+    public bool IsPowerPlanSelectionEditable => SelectedProfile is not null && !_powerApplied;
 
     // ─── Settings properties ──────────────────────────────────────────────────
 
@@ -313,6 +386,8 @@ public sealed class MainViewModel : BaseViewModel
     public ICommand RevertNowCommand { get; }
     public ICommand RevertResolutionCommand { get; }
     public ICommand RevertSaturationCommand { get; }
+    public ICommand ApplyPowerPlanCommand { get; }
+    public ICommand RevertPowerPlanCommand { get; }
     public ICommand ToggleMonitorCommand { get; }
     public ICommand RedetectMonitorsCommand { get; }
     public ICommand SaveSettingsCommand  { get; }
@@ -371,8 +446,9 @@ public sealed class MainViewModel : BaseViewModel
     private void ApplyNow()
     {
         if (SelectedProfile is null) return;
+        ProfileViewModel profile = SelectedProfile;
 
-        if (!TryResolveProfileDeviceName(SelectedProfile, out string? deviceName, out string? error))
+        if (!TryResolveProfileDeviceName(profile, out string? deviceName, out string? error))
         {
             StatusMessage = error;
             return;
@@ -381,28 +457,34 @@ public sealed class MainViewModel : BaseViewModel
         bool resolutionOk = false;
         bool resolutionSkippedAsActive = !IsResolutionEditable;
         if (IsResolutionEditable)
-            resolutionOk = ApplyResolution(SelectedProfile, deviceName);
+            resolutionOk = ApplyResolution(profile, deviceName);
 
         var saturation = IsNvidiaAvailable
             ? IsSaturationEditable
-                ? ApplySaturation(SelectedProfile, deviceName)
+                ? ApplySaturation(profile, deviceName)
                 : new SaturationApplyResult(false, "Saturação: já aplicada")
             : new SaturationApplyResult(false, string.Empty);
 
+        string powerMessage = string.Empty;
+        bool powerOk = IsPowerPlanEditable && ApplyPowerPlan(profile.GetModel(), out powerMessage);
+
         if (resolutionOk) MarkResolutionApplied();
         if (saturation.AnyApplied) MarkSaturationApplied();
+        if (powerOk) MarkPowerApplied();
 
         CurrentResolution = _displaySvc.GetCurrentResolution(deviceName);
-        string resolutionInfo = SelectedProfile.TargetResolution is null
+        string resolutionInfo = profile.TargetResolution is null
             ? "Resolução: ignorada"
             : resolutionSkippedAsActive
                 ? "Resolução: já aplicada"
             : resolutionOk
                 ? $"Resolução: {CurrentResolution}"
                 : "Resolução falhou";
-        StatusMessage = string.IsNullOrWhiteSpace(saturation.Message)
-            ? resolutionInfo
-            : $"{resolutionInfo} | {saturation.Message}";
+
+        var parts = new List<string> { resolutionInfo };
+        if (!string.IsNullOrWhiteSpace(saturation.Message)) parts.Add(saturation.Message);
+        if (!string.IsNullOrWhiteSpace(powerMessage)) parts.Add(powerMessage);
+        StatusMessage = string.Join(" | ", parts);
     }
 
     private void ApplyResolutionOnly()
@@ -446,27 +528,41 @@ public sealed class MainViewModel : BaseViewModel
         StatusMessage = result.Message;
     }
 
-    private void RevertNow()
+    private void ApplyPowerPlanOnly()
     {
         if (SelectedProfile is null) return;
 
-        if (!TryResolveProfileDeviceName(SelectedProfile, out string? deviceName, out string? error))
+        bool ok = ApplyPowerPlan(SelectedProfile.GetModel(), out string message);
+        if (ok) MarkPowerApplied();
+
+        StatusMessage = string.IsNullOrWhiteSpace(message)
+            ? "Nenhum plano de energia configurado para aplicar."
+            : message;
+    }
+
+    private void RevertNow()
+    {
+        if (SelectedProfile is null) return;
+        ProfileViewModel profile = SelectedProfile;
+
+        if (!TryResolveProfileDeviceName(profile, out string? deviceName, out string? error))
         {
             StatusMessage = error;
             return;
         }
 
-        _displaySvc.RestoreResolution(deviceName, GetResolutionRestoreTarget(SelectedProfile));
+        _displaySvc.RestoreResolution(deviceName, GetResolutionRestoreTarget(profile));
         if (IsNvidiaAvailable || _saturationApplied)
-        {
-            RestoreSaturation(deviceName, SelectedProfile);
-            _displaySvc.ResetExtraSaturation(deviceName);
-        }
+            RestoreSaturationTargets(profile.GetModel(), deviceName, useFallbackLevel: true);
+
+        RestorePowerPlan(profile.GetModel(), out string powerMessage);
+
         CurrentResolution = _displaySvc.GetCurrentResolution(deviceName);
-        DisplayResolution? restoredResolution = GetResolutionRestoreTarget(SelectedProfile);
-        StatusMessage = restoredResolution is not null
+        DisplayResolution? restoredResolution = GetResolutionRestoreTarget(profile);
+        string status = restoredResolution is not null
             ? $"Resolução aplicada ao reverter: {restoredResolution}"
             : "Configurações revertidas.";
+        StatusMessage = string.IsNullOrWhiteSpace(powerMessage) ? status : $"{status} | {powerMessage}";
         ClearAppliedState();
     }
 
@@ -509,16 +605,32 @@ public sealed class MainViewModel : BaseViewModel
             return;
         }
 
-        RestoreSaturation(deviceName, SelectedProfile);
-        _displaySvc.ResetExtraSaturation(deviceName);
+        RestoreSaturationTargets(SelectedProfile.GetModel(), deviceName, useFallbackLevel: true);
         _saturationApplied = false;
         ClearPersistedAppliedFlag(saturation: true);
         RefreshAppliedState();
         StatusMessage = "Saturação revertida.";
     }
 
+    private void RevertPowerPlanOnly()
+    {
+        if (SelectedProfile is null) return;
+        AppProfile model = SelectedProfile.GetModel();
+
+        bool ok = RestorePowerPlan(model, out string message);
+        _powerApplied = IsPowerPersistedFor(SelectedProfile);
+        RefreshAppliedState();
+
+        StatusMessage = ok
+            ? message
+            : string.IsNullOrWhiteSpace(message)
+                ? "Nenhum plano de energia aplicado para reverter."
+                : message;
+    }
+
     private bool CanApplyAnything()
-        => SelectedProfile is not null && (IsResolutionEditable || IsSaturationEditable);
+        => SelectedProfile is not null
+           && (IsResolutionEditable || IsSaturationEditable || IsPowerPlanEditable);
 
     private bool ApplyResolution(ProfileViewModel profile, string? deviceName)
     {
@@ -533,23 +645,70 @@ public sealed class MainViewModel : BaseViewModel
         return ok;
     }
 
-    private SaturationApplyResult ApplySaturation(ProfileViewModel profile, string? deviceName)
+    // ─── Digital Vibrance / saturation (per target monitor) ───────────────────
+
+    /// <summary>
+    /// Applies the profile's Digital Vibrance / Extra Saturation to its vibrance monitor(s)
+    /// (same monitor as the resolution, one specific monitor, or all of them).
+    /// </summary>
+    private SaturationApplyResult ApplySaturation(ProfileViewModel profile, string? resolutionDeviceName)
     {
         if (!IsNvidiaAvailable)
             return new SaturationApplyResult(false, string.Empty);
 
-        int? originalRawLevel = _displaySvc.GetCurrentVibranceRawLevel(deviceName);
-        var result = ApplySaturation(
-            deviceName,
-            profile.VibranceEnabled,
-            profile.DigitalVibrance,
-            profile.ExtraSaturationEnabled,
-            profile.ExtraSaturation);
+        AppProfile model = profile.GetModel();
+        if (!TryResolveSaturationTargets(model, resolutionDeviceName, out var targets, out string error))
+            return new SaturationApplyResult(false, error);
 
+        // Capture the original driver level of every target before touching it.
+        var originals = new List<SavedVibranceLevel>();
+        foreach (SaturationTarget target in targets)
+        {
+            if (_displaySvc.GetCurrentVibranceRawLevel(target.DeviceName) is int rawLevel)
+            {
+                originals.Add(new SavedVibranceLevel
+                {
+                    DeviceName = target.DeviceName,
+                    StableId = target.StableId,
+                    RawLevel = rawLevel
+                });
+            }
+        }
+
+        SaturationApplyResult result = ApplySaturationToTargets(model, targets);
         if (result.AnyApplied)
-            RememberSaturationApplied(profile, deviceName, originalRawLevel);
+            RememberSaturationApplied(profile, resolutionDeviceName, originals);
 
         return result;
+    }
+
+    private SaturationApplyResult ApplySaturationToTargets(AppProfile profile, IReadOnlyList<SaturationTarget> targets)
+    {
+        bool vibranceEnabled = profile.DigitalVibrance >= 0;
+        bool extraEnabled = profile.ExtraSaturation >= 0;
+
+        var messages = new List<string>();
+        bool anyApplied = false;
+
+        foreach (SaturationTarget target in targets)
+        {
+            SaturationApplyResult result = ApplySaturation(
+                target.DeviceName,
+                vibranceEnabled,
+                vibranceEnabled ? profile.DigitalVibrance : 0,
+                extraEnabled,
+                extraEnabled ? profile.ExtraSaturation : 0);
+
+            anyApplied |= result.AnyApplied;
+            if (string.IsNullOrWhiteSpace(result.Message))
+                continue;
+
+            messages.Add(targets.Count > 1 || profile.VibranceTargetMode != VibranceTargetMode.SameAsResolution
+                ? $"{target.Label}: {result.Message}"
+                : result.Message);
+        }
+
+        return new SaturationApplyResult(anyApplied, string.Join(" | ", messages));
     }
 
     private SaturationApplyResult ApplySaturation(
@@ -573,7 +732,15 @@ public sealed class MainViewModel : BaseViewModel
 
         if (vibranceEnabled || extraSaturationEnabled)
         {
-            if (NvApiService.IsAvailable)
+            if (!NvApiService.IsAvailable)
+            {
+                parts.Add("Digital Vibrance indisponível: driver NVIDIA/NvAPI não detectado");
+            }
+            else if (!_displaySvc.SupportsVibrance(deviceName))
+            {
+                parts.Add("Digital Vibrance indisponível: este monitor não está ligado à GPU NVIDIA");
+            }
+            else
             {
                 bool vibranceOk = _displaySvc.SetVibrance(deviceName, effectiveVibrance);
                 WriteNvApiLog(vibranceOk);
@@ -581,10 +748,6 @@ public sealed class MainViewModel : BaseViewModel
                     ? BuildVibranceStatus(baseVibrance, extraVibrance, requestedVibrance, effectiveVibrance)
                     : $"Digital Vibrance não aplicado: {NvApiService.LastError}");
                 anyApplied |= vibranceOk;
-            }
-            else
-            {
-                parts.Add("Digital Vibrance indisponível: driver NVIDIA/NvAPI não detectado");
             }
         }
         else
@@ -607,6 +770,273 @@ public sealed class MainViewModel : BaseViewModel
         }
 
         return new SaturationApplyResult(anyApplied, string.Join(" | ", parts));
+    }
+
+    /// <summary>
+    /// Resolves the monitor(s) the vibrance settings of a profile apply to. The check runs
+    /// against the live monitor list: a saved monitor that is not connected is an error,
+    /// never silently replaced by another one.
+    /// </summary>
+    private bool TryResolveSaturationTargets(
+        AppProfile profile,
+        string? resolutionDeviceName,
+        out List<SaturationTarget> targets,
+        out string error)
+    {
+        targets = [];
+        error = string.Empty;
+
+        switch (profile.VibranceTargetMode)
+        {
+            case VibranceTargetMode.All:
+                foreach (DisplayMonitor monitor in Monitors)
+                    targets.Add(ToSaturationTarget(monitor));
+
+                if (targets.Count == 0)
+                    error = "Nenhum monitor detectado para aplicar o Digital Vibrance.";
+                return targets.Count > 0;
+
+            case VibranceTargetMode.Specific:
+            {
+                DisplayMonitor? monitor = ResolveMonitor(
+                    profile.VibranceMonitorStableId,
+                    profile.VibranceMonitorDeviceName,
+                    allowFallback: false);
+
+                if (monitor is null)
+                {
+                    error = "Monitor do Digital Vibrance não encontrado. Use Redetectar e selecione o monitor novamente.";
+                    return false;
+                }
+
+                profile.VibranceMonitorDeviceName = monitor.DeviceName;
+                if (!string.IsNullOrWhiteSpace(monitor.StableId))
+                    profile.VibranceMonitorStableId = monitor.StableId;
+
+                targets.Add(ToSaturationTarget(monitor));
+                return true;
+            }
+
+            default:
+            {
+                string? device = _displaySvc.ResolveDeviceName(resolutionDeviceName);
+                if (string.IsNullOrWhiteSpace(device))
+                {
+                    error = "Não foi possível identificar o monitor principal.";
+                    return false;
+                }
+
+                DisplayMonitor? monitor = Monitors.FirstOrDefault(m =>
+                    m.DeviceName.Equals(device, StringComparison.OrdinalIgnoreCase));
+                targets.Add(monitor is not null
+                    ? ToSaturationTarget(monitor)
+                    : new SaturationTarget(device, null, device));
+                return true;
+            }
+        }
+    }
+
+    private static SaturationTarget ToSaturationTarget(DisplayMonitor monitor)
+        => new(
+            monitor.DeviceName,
+            string.IsNullOrWhiteSpace(monitor.StableId) ? null : monitor.StableId,
+            monitor.ShortLabel);
+
+    /// <summary>
+    /// Puts the vibrance (and gamma ramp) of every target monitor back to what it was before
+    /// ResSync changed it.
+    /// </summary>
+    private void RestoreSaturationTargets(AppProfile profile, string? resolutionDeviceName, bool useFallbackLevel)
+    {
+        if (!IsNvidiaAvailable)
+            return;
+
+        if (!TryResolveSaturationTargets(profile, resolutionDeviceName, out var targets, out string error))
+        {
+            AppLogger.Warn($"Saturation restore: {error}");
+            return;
+        }
+
+        foreach (SaturationTarget target in targets)
+        {
+            RestoreVibranceOn(target, useFallbackLevel);
+            _displaySvc.ResetExtraSaturation(target.DeviceName);
+        }
+    }
+
+    private void RestoreVibranceOn(SaturationTarget target, bool useFallbackLevel)
+    {
+        if (_displaySvc.RestoreVibrance(target.DeviceName))
+            return;
+
+        SavedVibranceLevel? saved = FindSavedVibrance(_config.AppliedState, target.DeviceName, target.StableId);
+        if (saved is not null && _displaySvc.RestoreVibranceLevel(target.DeviceName, saved.RawLevel))
+            return;
+
+        if (useFallbackLevel)
+            _displaySvc.SetVibrance(target.DeviceName, 0);
+    }
+
+    private static SavedVibranceLevel? FindSavedVibrance(AppliedDisplayState state, string? deviceName, string? stableId)
+        => state.OriginalVibranceLevels.FirstOrDefault(level =>
+            (!string.IsNullOrWhiteSpace(stableId)
+             && !string.IsNullOrWhiteSpace(level.StableId)
+             && level.StableId.Equals(stableId, StringComparison.OrdinalIgnoreCase))
+            || (string.IsNullOrWhiteSpace(stableId)
+                && !string.IsNullOrWhiteSpace(deviceName)
+                && string.Equals(level.DeviceName, deviceName, StringComparison.OrdinalIgnoreCase)));
+
+    // ─── Power plan ───────────────────────────────────────────────────────────
+
+    private static bool SameGuid(string? left, string? right)
+        => Guid.TryParse(left, out Guid a) && Guid.TryParse(right, out Guid b) && a == b;
+
+    private string PowerPlanName(string id)
+        => OpenPowerPlans.FirstOrDefault(p => SameGuid(p.Id, id))?.Name ?? id;
+
+    /// <summary>Activates the profile's "on open" power plan, remembering the one to go back to.</summary>
+    private bool ApplyPowerPlan(AppProfile profile, out string message)
+    {
+        message = string.Empty;
+
+        string? target = profile.PowerPlanOnOpen;
+        if (string.IsNullOrWhiteSpace(target))
+            return false;
+
+        if (!_powerSvc.PlanExists(target))
+        {
+            message = "Plano de energia ao abrir não encontrado neste computador";
+            return false;
+        }
+
+        AppliedDisplayState state = _config.AppliedState;
+        string? current = _powerSvc.GetActivePlanId();
+
+        bool ok = SameGuid(current, target) || _powerSvc.SetActivePlan(target);
+        if (!ok)
+        {
+            message = "Não foi possível trocar o plano de energia";
+            return false;
+        }
+
+        // Keep the very first plan as the one to restore, even if another profile takes over.
+        if (!state.PowerPlanApplied)
+            state.OriginalPowerPlanId = current;
+
+        state.PowerPlanApplied = true;
+        state.PowerPlanProfileId = profile.Id;
+        state.UpdatedAt = DateTime.Now;
+        _configSvc.Save(_config);
+
+        message = $"Plano de energia: {PowerPlanName(target)}";
+        return true;
+    }
+
+    /// <summary>
+    /// Activates the profile's "on close" power plan, or goes back to the plan that was active
+    /// before the "on open" plan was applied.
+    /// </summary>
+    private bool RestorePowerPlan(AppProfile profile, out string message)
+    {
+        message = string.Empty;
+
+        AppliedDisplayState state = _config.AppliedState;
+        bool owner = state.PowerPlanApplied
+            && string.Equals(state.PowerPlanProfileId, profile.Id, StringComparison.OrdinalIgnoreCase);
+        bool anotherProfileOwnsIt = state.PowerPlanApplied && !owner;
+
+        string? target = null;
+        if (!string.IsNullOrWhiteSpace(profile.PowerPlanOnClose))
+        {
+            // Another profile (still running) set the current plan: do not override it.
+            if (anotherProfileOwnsIt)
+                return false;
+
+            target = profile.PowerPlanOnClose;
+        }
+        else if (owner)
+        {
+            target = state.OriginalPowerPlanId;
+        }
+
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            if (owner) ClearPowerPlanState();
+            return false;
+        }
+
+        if (!_powerSvc.PlanExists(target))
+        {
+            if (owner) ClearPowerPlanState();
+            message = "Plano de energia ao fechar não encontrado neste computador";
+            return false;
+        }
+
+        bool ok = SameGuid(_powerSvc.GetActivePlanId(), target) || _powerSvc.SetActivePlan(target);
+        if (!ok)
+        {
+            message = "Não foi possível trocar o plano de energia";
+            return false;
+        }
+
+        if (owner) ClearPowerPlanState();
+        message = $"Plano de energia: {PowerPlanName(target)}";
+        return true;
+    }
+
+    private void ClearPowerPlanState()
+    {
+        AppliedDisplayState state = _config.AppliedState;
+        state.PowerPlanApplied = false;
+        state.PowerPlanProfileId = null;
+        state.OriginalPowerPlanId = null;
+
+        if (!state.ResolutionApplied && !state.SaturationApplied)
+            _config.AppliedState = new AppliedDisplayState();
+
+        _configSvc.Save(_config);
+    }
+
+    private bool IsPowerPersistedFor(ProfileViewModel profile)
+    {
+        AppliedDisplayState state = _config.AppliedState;
+        return state.PowerPlanApplied
+               && state.PowerPlanProfileId?.Equals(profile.Id, StringComparison.OrdinalIgnoreCase) == true
+               && !string.IsNullOrWhiteSpace(profile.PowerPlanOnOpen)
+               && SameGuid(_powerSvc.GetActivePlanId(), profile.PowerPlanOnOpen);
+    }
+
+    /// <summary>(Re)loads the installed power plans into both pickers.</summary>
+    private void RefreshPowerPlans()
+    {
+        IReadOnlyList<PowerPlan> plans = _powerSvc.GetPlans();
+
+        OpenPowerPlans.Clear();
+        ClosePowerPlans.Clear();
+        OpenPowerPlans.Add(new PowerPlan { Id = PowerPlan.NoneId, Name = "Não alterar" });
+        ClosePowerPlans.Add(new PowerPlan { Id = PowerPlan.NoneId, Name = "Restaurar o plano anterior" });
+
+        foreach (PowerPlan plan in plans)
+        {
+            OpenPowerPlans.Add(plan);
+            ClosePowerPlans.Add(plan);
+        }
+
+        // Keep saved choices visible even when their plan was deleted from Windows.
+        foreach (ProfileViewModel profile in Profiles)
+        {
+            AddMissingPlanEntry(OpenPowerPlans, profile.PowerPlanOnOpen);
+            AddMissingPlanEntry(ClosePowerPlans, profile.PowerPlanOnClose);
+            profile.RaisePowerPlansChanged();
+        }
+    }
+
+    private static void AddMissingPlanEntry(ObservableCollection<PowerPlan> list, string id)
+    {
+        if (string.IsNullOrWhiteSpace(id) || list.Any(p => SameGuid(p.Id, id)))
+            return;
+
+        list.Add(new PowerPlan { Id = id, Name = "(plano não encontrado)" });
     }
 
     private static string BuildVibranceStatus(
@@ -687,10 +1117,13 @@ public sealed class MainViewModel : BaseViewModel
                 return;
             }
 
+            bool canInstall = !string.IsNullOrWhiteSpace(update.InstallerUrl);
             string updateText =
                 $"Nova versão disponível: {update.TagName}\n\n" +
-                $"Versão atual: {CurrentAppVersion}\n" +
-                $"Deseja abrir o download agora?";
+                $"Versão atual: {CurrentAppVersion}\n\n" +
+                (canInstall
+                    ? "Deseja baixar e instalar agora?\nO ResSync será fechado e aberto novamente automaticamente."
+                    : "Esta versão não traz o instalador. Deseja abrir a página da versão?");
             UpdateStatusMessage = $"Nova versão disponível: {update.TagName}";
             StatusMessage = $"Atualização disponível: {update.TagName}";
 
@@ -703,15 +1136,13 @@ public sealed class MainViewModel : BaseViewModel
             if (result != MessageBoxResult.Yes)
                 return;
 
-            string url = update.DownloadUrl ?? update.ReleaseUrl;
-            if (!GitHubUpdateService.OpenUrl(url))
+            if (canInstall)
             {
-                MessageBox.Show(
-                    $"Não foi possível abrir o link automaticamente.\n\nAcesse: {update.ReleaseUrl}",
-                    "ResSync — Atualizações",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Warning);
+                await InstallUpdateAsync(update);
+                return;
             }
+
+            OpenReleasePage(update);
         }
         catch (Exception ex)
         {
@@ -727,6 +1158,68 @@ public sealed class MainViewModel : BaseViewModel
                     MessageBoxImage.Warning);
             }
         }
+    }
+
+    /// <summary>
+    /// Downloads the release installer and runs it. The installer replaces the app files and
+    /// starts the new version, so this app exits as soon as the installer is running.
+    /// </summary>
+    private async Task InstallUpdateAsync(UpdateInfo update)
+    {
+        try
+        {
+            var progress = new Progress<int>(percent =>
+            {
+                UpdateStatusMessage = $"Baixando a atualização... {percent}%";
+                StatusMessage = UpdateStatusMessage;
+            });
+
+            UpdateStatusMessage = "Baixando a atualização...";
+            string installerPath = await _updateSvc.DownloadInstallerAsync(update, progress);
+
+            UpdateStatusMessage = "Instalando a atualização...";
+            StatusMessage = UpdateStatusMessage;
+
+            if (!_updateSvc.LaunchInstaller(installerPath))
+            {
+                MessageBox.Show(
+                    $"Não foi possível iniciar o instalador.\n\nVocê pode executá-lo manualmente:\n{installerPath}",
+                    "ResSync — Atualizações",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+                return;
+            }
+
+            // Closing restores the display/power state and releases the files for the installer.
+            ((App)Application.Current).ExitApplication();
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Exception("Installing the update failed", ex);
+            UpdateStatusMessage = "Falha ao baixar a atualização.";
+            StatusMessage = "Falha ao baixar a atualização.";
+
+            MessageBoxResult openPage = MessageBox.Show(
+                $"Não foi possível baixar a atualização.\n\n{ex.Message}\n\nDeseja abrir a página da versão para baixar manualmente?",
+                "ResSync — Atualizações",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning);
+
+            if (openPage == MessageBoxResult.Yes)
+                OpenReleasePage(update);
+        }
+    }
+
+    private static void OpenReleasePage(UpdateInfo update)
+    {
+        if (GitHubUpdateService.OpenUrl(update.ReleaseUrl))
+            return;
+
+        MessageBox.Show(
+            $"Não foi possível abrir o link automaticamente.\n\nAcesse: {update.ReleaseUrl}",
+            "ResSync — Atualizações",
+            MessageBoxButton.OK,
+            MessageBoxImage.Warning);
     }
 
     private void FixNvidia()
@@ -796,6 +1289,13 @@ public sealed class MainViewModel : BaseViewModel
     {
         Application.Current.Dispatcher.Invoke(() =>
         {
+            AppLogger.Info($"Process started: {profile.Name} ({profile.ExecutableName})");
+            EnsureMonitorsUpToDate();
+
+            // Power plan first: it does not depend on any monitor being resolved.
+            ApplyPowerPlan(profile, out string powerMessage);
+            RefreshPowerAppliedFlag();
+
             if (!TryResolveProfileDeviceName(profile, out string? dev, out string? error))
             {
                 StatusMessage = $"[{profile.Name}] {error}";
@@ -805,25 +1305,27 @@ public sealed class MainViewModel : BaseViewModel
             if (profile.TargetResolution is not null)
                 _displaySvc.SetResolution(dev, profile.TargetResolution);
 
-            var saturation = ApplySaturation(
-                dev,
-                profile.DigitalVibrance >= 0,
-                profile.DigitalVibrance >= 0 ? profile.DigitalVibrance : 0,
-                profile.ExtraSaturation >= 0,
-                profile.ExtraSaturation >= 0 ? profile.ExtraSaturation : 0);
+            var saturation = new SaturationApplyResult(false, string.Empty);
+            if (IsNvidiaAvailable && (profile.DigitalVibrance >= 0 || profile.ExtraSaturation >= 0))
+            {
+                if (TryResolveSaturationTargets(profile, dev, out var targets, out string saturationError))
+                    saturation = ApplySaturationToTargets(profile, targets);
+                else
+                    saturation = new SaturationApplyResult(false, saturationError);
+            }
 
             CurrentResolution = _displaySvc.GetCurrentResolution(dev);
-            string appliedText = profile.TargetResolution is not null
-                ? profile.TargetResolution.ToString()
-                : string.Empty;
+            var parts = new List<string>();
+            if (profile.TargetResolution is not null)
+                parts.Add(profile.TargetResolution.ToString());
             if (!string.IsNullOrWhiteSpace(saturation.Message))
-                appliedText = string.IsNullOrWhiteSpace(appliedText)
-                    ? saturation.Message
-                    : $"{appliedText} | {saturation.Message}";
+                parts.Add(saturation.Message);
+            if (!string.IsNullOrWhiteSpace(powerMessage))
+                parts.Add(powerMessage);
 
-            StatusMessage = string.IsNullOrWhiteSpace(appliedText)
+            StatusMessage = parts.Count == 0
                 ? $"[{profile.Name}] aberto"
-                : $"[{profile.Name}] aberto → {appliedText}";
+                : $"[{profile.Name}] aberto → {string.Join(" | ", parts)}";
         });
     }
 
@@ -831,20 +1333,48 @@ public sealed class MainViewModel : BaseViewModel
     {
         Application.Current.Dispatcher.Invoke(() =>
         {
+            AppLogger.Info($"Process stopped: {profile.Name} ({profile.ExecutableName})");
+            EnsureMonitorsUpToDate();
+
+            RestorePowerPlan(profile, out string powerMessage);
+            RefreshPowerAppliedFlag();
+
             if (!TryResolveProfileDeviceName(profile, out string? dev, out string? error))
             {
-                StatusMessage = $"[{profile.Name}] {error}";
+                StatusMessage = string.IsNullOrWhiteSpace(powerMessage)
+                    ? $"[{profile.Name}] {error}"
+                    : $"[{profile.Name}] {error} | {powerMessage}";
                 return;
             }
 
             _displaySvc.RestoreResolution(dev, profile.ExitResolution);
-            _displaySvc.RestoreVibrance(dev);
-            _displaySvc.ResetExtraSaturation(dev);
+
+            if (TryResolveSaturationTargets(profile, dev, out var targets, out _))
+            {
+                foreach (SaturationTarget target in targets)
+                {
+                    _displaySvc.RestoreVibrance(target.DeviceName);
+                    _displaySvc.ResetExtraSaturation(target.DeviceName);
+                }
+            }
+
             CurrentResolution = _displaySvc.GetCurrentResolution(dev);
-            StatusMessage = profile.ExitResolution is not null
+            string status = profile.ExitResolution is not null
                 ? $"[{profile.Name}] fechado → {profile.ExitResolution}"
                 : $"[{profile.Name}] fechado → resolução restaurada";
+            StatusMessage = string.IsNullOrWhiteSpace(powerMessage) ? status : $"{status} | {powerMessage}";
         });
+    }
+
+    /// <summary>Keeps the "power plan applied" UI flag in sync after an automatic change.</summary>
+    private void RefreshPowerAppliedFlag()
+    {
+        bool applied = SelectedProfile is not null && IsPowerPersistedFor(SelectedProfile);
+        if (_powerApplied == applied)
+            return;
+
+        _powerApplied = applied;
+        RefreshAppliedState();
     }
 
     // ─── Helpers ──────────────────────────────────────────────────────────────
@@ -879,6 +1409,10 @@ public sealed class MainViewModel : BaseViewModel
 
             Set(ref _selectedMonitorForProfile, monitor, nameof(SelectedMonitorForProfile));
 
+            if (profile is not null)
+                MigrateVibranceMonitorIdentity(profile.GetModel());
+            SyncVibranceTargetSelection();
+
             RefreshResolutions(monitor?.DeviceName);
             SyncResolutionSelectionsFromProfile();
             DetectAppliedState(profile, monitor?.DeviceName);
@@ -898,7 +1432,106 @@ public sealed class MainViewModel : BaseViewModel
         }
 
         if (updateStatus)
+        {
+            RefreshPowerPlans();
             StatusMessage = $"Monitores redetectados: {Monitors.Count} (configurações preservadas)";
+        }
+    }
+
+    /// <summary>
+    /// Re-reads the monitors straight from Windows and refreshes the UI state only when the
+    /// topology really changed. Called right before a game is opened/closed so the monitor a
+    /// profile points to is always resolved against what is connected at that moment.
+    /// </summary>
+    private void EnsureMonitorsUpToDate()
+    {
+        try
+        {
+            IReadOnlyList<DisplayMonitor> live = _displaySvc.GetMonitors();
+            bool same = live.Count == Monitors.Count
+                && live.Zip(Monitors, (a, b) =>
+                        a.DeviceName.Equals(b.DeviceName, StringComparison.OrdinalIgnoreCase)
+                        && a.StableId.Equals(b.StableId, StringComparison.OrdinalIgnoreCase)
+                        && a.IsPrimary == b.IsPrimary)
+                    .All(match => match);
+
+            if (!same)
+            {
+                AppLogger.Info("Monitor topology changed since the last scan; refreshing before applying settings.");
+                RedetectMonitors(updateStatus: false);
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn($"Could not verify the monitor topology: {ex.Message}");
+        }
+    }
+
+    /// <summary>Selects, in the vibrance picker, the entry that matches the profile's saved choice.</summary>
+    private void SyncVibranceTargetSelection()
+    {
+        VibranceTargetOption? option = null;
+
+        if (SelectedProfile is ProfileViewModel profile)
+        {
+            option = profile.VibranceTargetMode switch
+            {
+                VibranceTargetMode.All => VibranceTargets.FirstOrDefault(o => o.Mode == VibranceTargetMode.All),
+                VibranceTargetMode.Specific => VibranceTargets.FirstOrDefault(o =>
+                    o.Mode == VibranceTargetMode.Specific
+                    && o.Monitor is not null
+                    && MonitorMatchesIdentity(
+                        profile.VibranceMonitorStableId, profile.VibranceMonitorDeviceName, o.Monitor)),
+                _ => VibranceTargets.FirstOrDefault(o => o.Mode == VibranceTargetMode.SameAsResolution)
+            };
+        }
+
+        Set(ref _selectedVibranceTarget, option, nameof(SelectedVibranceTarget));
+        UpdateVibranceNotice();
+    }
+
+    /// <summary>Keeps a saved vibrance monitor pointing at the current identity of that monitor.</summary>
+    private void MigrateVibranceMonitorIdentity(AppProfile profile)
+    {
+        if (profile.VibranceTargetMode != VibranceTargetMode.Specific)
+            return;
+
+        DisplayMonitor? monitor = ResolveMonitor(
+            profile.VibranceMonitorStableId, profile.VibranceMonitorDeviceName, allowFallback: false);
+        if (monitor is null)
+            return;
+
+        profile.VibranceMonitorDeviceName = monitor.DeviceName;
+        if (!string.IsNullOrWhiteSpace(monitor.StableId))
+            profile.VibranceMonitorStableId = monitor.StableId;
+    }
+
+    /// <summary>Warns when the chosen vibrance monitor is missing or not driven by the NVIDIA GPU.</summary>
+    private void UpdateVibranceNotice()
+    {
+        if (SelectedProfile is null || !IsNvidiaAvailable)
+        {
+            VibranceMonitorNotice = string.Empty;
+            return;
+        }
+
+        AppProfile model = SelectedProfile.GetModel();
+        string? resolutionDevice = ResolveProfileMonitor(model, allowFallback: false)?.DeviceName;
+
+        if (!TryResolveSaturationTargets(model, resolutionDevice, out var targets, out string error))
+        {
+            VibranceMonitorNotice = error;
+            return;
+        }
+
+        var unsupported = targets
+            .Where(t => !_displaySvc.SupportsVibrance(t.DeviceName))
+            .Select(t => t.Label)
+            .ToList();
+
+        VibranceMonitorNotice = unsupported.Count == 0
+            ? string.Empty
+            : $"{string.Join(", ", unsupported)}: não está ligado à GPU NVIDIA — o Digital Vibrance não terá efeito.";
     }
 
     private void RunWithoutSelectionPersistence(Action action)
@@ -919,10 +1552,17 @@ public sealed class MainViewModel : BaseViewModel
     {
         AppLogger.Info("RefreshMonitors begin");
         Monitors.Clear();
+        VibranceTargets.Clear();
+        VibranceTargets.Add(new VibranceTargetOption { Mode = VibranceTargetMode.SameAsResolution });
+        VibranceTargets.Add(new VibranceTargetOption { Mode = VibranceTargetMode.All });
+
         foreach (var m in _displaySvc.GetMonitors())
         {
             Monitors.Add(m);
-            AppLogger.Info($"Monitor detected. Device={m.DeviceName}, StableId={m.StableId}, Description={m.Description}, Primary={m.IsPrimary}");
+            VibranceTargets.Add(new VibranceTargetOption { Mode = VibranceTargetMode.Specific, Monitor = m });
+            AppLogger.Info(
+                $"Monitor detected. Device={m.DeviceName}, StableId={m.StableId}, LegacyId={m.LegacyStableId}, " +
+                $"Description={m.Description}, Size={m.Width}x{m.Height}, Primary={m.IsPrimary}");
         }
         AppLogger.Info($"RefreshMonitors complete. Count={Monitors.Count}");
     }
@@ -940,11 +1580,16 @@ public sealed class MainViewModel : BaseViewModel
     {
         if (!string.IsNullOrWhiteSpace(stableId))
         {
-            var monitor = Monitors.FirstOrDefault(m =>
-                !string.IsNullOrWhiteSpace(m.StableId)
-                && m.StableId.Equals(stableId, StringComparison.OrdinalIgnoreCase));
+            var monitor = Monitors.FirstOrDefault(m => m.MatchesStableId(stableId));
             if (monitor is not null)
                 return monitor;
+
+            // A saved identity that matches nothing means that physical monitor is not connected.
+            // Never fall back to the DISPLAYn name here: Windows may have handed that number to
+            // a different monitor, which is how settings used to land on the wrong screen.
+            return allowFallback
+                ? Monitors.FirstOrDefault(m => m.IsPrimary) ?? Monitors.FirstOrDefault()
+                : null;
         }
 
         if (!string.IsNullOrWhiteSpace(deviceName))
@@ -1020,7 +1665,7 @@ public sealed class MainViewModel : BaseViewModel
         if (!string.IsNullOrWhiteSpace(stableId)
             && !string.IsNullOrWhiteSpace(monitor.StableId))
         {
-            return monitor.StableId.Equals(stableId, StringComparison.OrdinalIgnoreCase);
+            return monitor.MatchesStableId(stableId);
         }
 
         if (!string.IsNullOrWhiteSpace(deviceName))
@@ -1056,24 +1701,38 @@ public sealed class MainViewModel : BaseViewModel
             profile.TargetMonitorStableId = monitor.StableId;
     }
 
+    /// <summary>
+    /// Fills in the stable identity of profiles that predate it and migrates identities saved
+    /// by older versions to the current (display-config based) format.
+    /// </summary>
     private void BackfillMonitorStableIds()
     {
         bool changed = false;
 
         foreach (var profile in Profiles)
         {
-            if (!string.IsNullOrWhiteSpace(profile.TargetMonitorStableId)
-                || string.IsNullOrWhiteSpace(profile.TargetMonitorDeviceName))
+            if (string.IsNullOrWhiteSpace(profile.TargetMonitorStableId)
+                && string.IsNullOrWhiteSpace(profile.TargetMonitorDeviceName))
             {
-                continue;
+                // Targets the primary monitor; nothing to migrate.
+            }
+            else
+            {
+                DisplayMonitor? monitor = ResolveProfileMonitor(profile, allowFallback: false);
+                if (monitor is not null
+                    && !string.IsNullOrWhiteSpace(monitor.StableId)
+                    && !monitor.StableId.Equals(profile.TargetMonitorStableId, StringComparison.OrdinalIgnoreCase))
+                {
+                    profile.TargetMonitorStableId = monitor.StableId;
+                    profile.TargetMonitorDeviceName = monitor.DeviceName;
+                    changed = true;
+                }
             }
 
-            DisplayMonitor? monitor = ResolveProfileMonitor(profile, allowFallback: false);
-            if (monitor is null || string.IsNullOrWhiteSpace(monitor.StableId))
-                continue;
-
-            profile.TargetMonitorStableId = monitor.StableId;
-            changed = true;
+            AppProfile model = profile.GetModel();
+            string? before = model.VibranceMonitorStableId;
+            MigrateVibranceMonitorIdentity(model);
+            changed |= !string.Equals(before, model.VibranceMonitorStableId, StringComparison.OrdinalIgnoreCase);
         }
 
         if (!changed)
@@ -1087,7 +1746,7 @@ public sealed class MainViewModel : BaseViewModel
     {
         if (profile is null)
         {
-            SetAppliedState(resolutionApplied: false, saturationApplied: false);
+            SetAppliedState(resolutionApplied: false, saturationApplied: false, powerApplied: false);
             return;
         }
 
@@ -1098,7 +1757,9 @@ public sealed class MainViewModel : BaseViewModel
             && (IsPersistedSaturationActive(profile, deviceName)
                 || IsSaturationProbablyActive(profile, deviceName));
 
-        SetAppliedState(resolutionApplied, saturationApplied);
+        bool powerApplied = IsPowerPersistedFor(profile);
+
+        SetAppliedState(resolutionApplied, saturationApplied, powerApplied);
     }
 
     private bool IsPersistedResolutionActive(ProfileViewModel profile, string? deviceName)
@@ -1120,13 +1781,21 @@ public sealed class MainViewModel : BaseViewModel
         if (!state.SaturationApplied || !PersistedStateMatchesProfile(state, profile, deviceName))
             return false;
 
-        if (_displaySvc.IsExtraSaturationActive(deviceName))
-            return true;
+        if (!TryResolveSaturationTargets(profile.GetModel(), deviceName, out var targets, out _))
+            return false;
 
-        int? currentRawLevel = _displaySvc.GetCurrentVibranceRawLevel(deviceName);
-        return state.OriginalVibranceRawLevel is null
-            || currentRawLevel is null
-            || currentRawLevel.Value != state.OriginalVibranceRawLevel.Value;
+        foreach (SaturationTarget target in targets)
+        {
+            if (_displaySvc.IsExtraSaturationActive(target.DeviceName))
+                return true;
+
+            SavedVibranceLevel? saved = FindSavedVibrance(state, target.DeviceName, target.StableId);
+            int? currentRawLevel = _displaySvc.GetCurrentVibranceRawLevel(target.DeviceName);
+            if (saved is null || currentRawLevel is null || currentRawLevel.Value != saved.RawLevel)
+                return true;
+        }
+
+        return false;
     }
 
     private bool IsResolutionProbablyActive(ProfileViewModel profile)
@@ -1150,11 +1819,23 @@ public sealed class MainViewModel : BaseViewModel
         if (!profileUsesSaturation)
             return false;
 
-        int? currentVibrance = _displaySvc.GetCurrentVibrance(deviceName);
-        if (currentVibrance is not null && Math.Abs(currentVibrance.Value - Math.Clamp(requestedVibrance, 0, 100)) <= 2)
-            return true;
+        if (!TryResolveSaturationTargets(profile.GetModel(), deviceName, out var targets, out _))
+            return false;
 
-        return profile.ExtraSaturationEnabled && _displaySvc.IsExtraSaturationActive(deviceName);
+        foreach (SaturationTarget target in targets)
+        {
+            int? currentVibrance = _displaySvc.GetCurrentVibrance(target.DeviceName);
+            if (currentVibrance is not null
+                && Math.Abs(currentVibrance.Value - Math.Clamp(requestedVibrance, 0, 100)) <= 2)
+            {
+                return true;
+            }
+
+            if (profile.ExtraSaturationEnabled && _displaySvc.IsExtraSaturationActive(target.DeviceName))
+                return true;
+        }
+
+        return false;
     }
 
     private static int GetRequestedVibrance(ProfileViewModel profile)
@@ -1203,25 +1884,6 @@ public sealed class MainViewModel : BaseViewModel
             : null;
     }
 
-    private void RestoreSaturation(string? deviceName, ProfileViewModel profile)
-    {
-        if (!IsNvidiaAvailable)
-            return;
-
-        if (_displaySvc.RestoreVibrance(deviceName))
-            return;
-
-        AppliedDisplayState state = _config.AppliedState;
-        if (PersistedStateMatchesProfile(state, profile, deviceName)
-            && state.OriginalVibranceRawLevel is int rawLevel
-            && _displaySvc.RestoreVibranceLevel(deviceName, rawLevel))
-        {
-            return;
-        }
-
-        _displaySvc.SetVibrance(deviceName, 0);
-    }
-
     private void RememberResolutionApplied(ProfileViewModel profile, string? deviceName, DisplayResolution original)
     {
         AppliedDisplayState state = PrepareAppliedState(profile, deviceName);
@@ -1231,10 +1893,20 @@ public sealed class MainViewModel : BaseViewModel
         _configSvc.Save(_config);
     }
 
-    private void RememberSaturationApplied(ProfileViewModel profile, string? deviceName, int? originalRawLevel)
+    private void RememberSaturationApplied(
+        ProfileViewModel profile,
+        string? deviceName,
+        IEnumerable<SavedVibranceLevel> originalLevels)
     {
         AppliedDisplayState state = PrepareAppliedState(profile, deviceName);
-        state.OriginalVibranceRawLevel ??= originalRawLevel;
+
+        // Keep the very first level seen for each monitor: that is the one to go back to.
+        foreach (SavedVibranceLevel level in originalLevels)
+        {
+            if (FindSavedVibrance(state, level.DeviceName, level.StableId) is null)
+                state.OriginalVibranceLevels.Add(level);
+        }
+
         state.SaturationApplied = true;
         state.UpdatedAt = DateTime.Now;
         _configSvc.Save(_config);
@@ -1246,11 +1918,12 @@ public sealed class MainViewModel : BaseViewModel
         if (!PersistedStateMatchesProfile(state, profile, deviceName)
             || (!state.ResolutionApplied && !state.SaturationApplied))
         {
+            // Only the display part is reset; a power plan that is active stays tracked.
             state.ProfileId = profile.Id;
             state.TargetMonitorDeviceName = deviceName;
             state.TargetMonitorStableId = profile.TargetMonitorStableId;
             state.OriginalResolution = null;
-            state.OriginalVibranceRawLevel = null;
+            state.OriginalVibranceLevels = [];
             state.ResolutionApplied = false;
             state.SaturationApplied = false;
         }
@@ -1260,29 +1933,44 @@ public sealed class MainViewModel : BaseViewModel
 
     private void ClearPersistedAppliedFlag(bool resolution = false, bool saturation = false)
     {
+        AppliedDisplayState state = _config.AppliedState;
+
         if (resolution)
-            _config.AppliedState.ResolutionApplied = false;
+            state.ResolutionApplied = false;
 
         if (saturation)
-            _config.AppliedState.SaturationApplied = false;
+        {
+            state.SaturationApplied = false;
+            state.OriginalVibranceLevels = [];
+        }
 
-        if (!_config.AppliedState.ResolutionApplied && !_config.AppliedState.SaturationApplied)
-            _config.AppliedState = new AppliedDisplayState();
+        if (!state.ResolutionApplied && !state.SaturationApplied)
+            _config.AppliedState = KeepOnlyPowerPlanState(state);
 
         _configSvc.Save(_config);
     }
 
+    /// <summary>A fresh state that only carries over the active power plan bookkeeping.</summary>
+    private static AppliedDisplayState KeepOnlyPowerPlanState(AppliedDisplayState previous)
+        => new()
+        {
+            PowerPlanApplied = previous.PowerPlanApplied,
+            PowerPlanProfileId = previous.PowerPlanProfileId,
+            OriginalPowerPlanId = previous.OriginalPowerPlanId,
+            UpdatedAt = previous.UpdatedAt
+        };
+
     public void ClearPersistedAppliedState()
     {
         _config.AppliedState = new AppliedDisplayState();
-        SetAppliedState(resolutionApplied: false, saturationApplied: false);
+        SetAppliedState(resolutionApplied: false, saturationApplied: false, powerApplied: false);
         _configSvc.Save(_config);
     }
 
     public void RestorePersistedAppliedState()
     {
         AppliedDisplayState state = _config.AppliedState;
-        if (!state.ResolutionApplied && !state.SaturationApplied)
+        if (!state.ResolutionApplied && !state.SaturationApplied && !state.PowerPlanApplied)
             return;
 
         ProfileViewModel? profile = Profiles.FirstOrDefault(p =>
@@ -1303,19 +1991,59 @@ public sealed class MainViewModel : BaseViewModel
         }
 
         if (state.SaturationApplied)
-        {
-            if (IsNvidiaAvailable)
-            {
-                if (state.OriginalVibranceRawLevel is int rawLevel)
-                    _displaySvc.RestoreVibranceLevel(deviceName, rawLevel);
-                else
-                    _displaySvc.SetVibrance(deviceName, 0);
-            }
+            RestorePersistedSaturation(state, profile, deviceName);
 
-            _displaySvc.ResetExtraSaturation(deviceName);
+        if (state.PowerPlanApplied)
+        {
+            string? target = profile is not null && !string.IsNullOrWhiteSpace(profile.PowerPlanOnClose)
+                ? profile.PowerPlanOnClose
+                : state.OriginalPowerPlanId;
+
+            if (!string.IsNullOrWhiteSpace(target) && _powerSvc.PlanExists(target))
+                _powerSvc.SetActivePlan(target);
         }
 
         ClearPersistedAppliedState();
+    }
+
+    private void RestorePersistedSaturation(AppliedDisplayState state, ProfileViewModel? profile, string? deviceName)
+    {
+        if (!IsNvidiaAvailable)
+        {
+            _displaySvc.ResetExtraSaturation(deviceName);
+            return;
+        }
+
+        if (state.OriginalVibranceLevels.Count > 0)
+        {
+            foreach (SavedVibranceLevel level in state.OriginalVibranceLevels)
+            {
+                string? device = ResolveMonitor(level.StableId, level.DeviceName, allowFallback: false)?.DeviceName
+                                 ?? level.DeviceName;
+                if (string.IsNullOrWhiteSpace(device))
+                    continue;
+
+                _displaySvc.RestoreVibranceLevel(device, level.RawLevel);
+                _displaySvc.ResetExtraSaturation(device);
+            }
+
+            return;
+        }
+
+        // No recorded levels: fall back to the neutral level on the profile's vibrance monitor(s).
+        if (profile is not null
+            && TryResolveSaturationTargets(profile.GetModel(), deviceName, out var targets, out _))
+        {
+            foreach (SaturationTarget target in targets)
+            {
+                _displaySvc.SetVibrance(target.DeviceName, 0);
+                _displaySvc.ResetExtraSaturation(target.DeviceName);
+            }
+        }
+        else
+        {
+            _displaySvc.ResetExtraSaturation(deviceName);
+        }
     }
 
     private void MarkResolutionApplied()
@@ -1330,37 +2058,47 @@ public sealed class MainViewModel : BaseViewModel
         RefreshAppliedState();
     }
 
-    private void ClearAppliedState()
+    private void MarkPowerApplied()
     {
-        _config.AppliedState = new AppliedDisplayState();
-        _configSvc.Save(_config);
-        SetAppliedState(resolutionApplied: false, saturationApplied: false);
+        _powerApplied = true;
+        RefreshAppliedState();
     }
 
-    private void SetAppliedState(bool resolutionApplied, bool saturationApplied)
+    private void ClearAppliedState()
+    {
+        // Power plan bookkeeping survives: another running profile may still own the plan.
+        _config.AppliedState = KeepOnlyPowerPlanState(_config.AppliedState);
+        _configSvc.Save(_config);
+        SetAppliedState(
+            resolutionApplied: false,
+            saturationApplied: false,
+            powerApplied: SelectedProfile is not null && IsPowerPersistedFor(SelectedProfile));
+    }
+
+    private void SetAppliedState(bool resolutionApplied, bool saturationApplied, bool powerApplied)
     {
         _resolutionApplied = resolutionApplied;
         _saturationApplied = saturationApplied;
+        _powerApplied = powerApplied;
         RefreshAppliedState();
     }
 
     private void RefreshAppliedState()
     {
-        bool isApplied = _resolutionApplied || _saturationApplied;
+        bool isApplied = _resolutionApplied || _saturationApplied || _powerApplied;
         if (_isApplied != isApplied)
         {
             _isApplied = isApplied;
             OnPropertyChanged(nameof(IsApplied));
             OnPropertyChanged(nameof(IsProfileEditable));
-            OnPropertyChanged(nameof(IsResolutionEditable));
-            OnPropertyChanged(nameof(IsSaturationEditable));
-            OnPropertyChanged(nameof(IsMonitorSelectionEditable));
             OnPropertyChanged(nameof(ShowVibranceWarning));
         }
 
         OnPropertyChanged(nameof(IsResolutionEditable));
         OnPropertyChanged(nameof(IsSaturationEditable));
         OnPropertyChanged(nameof(IsMonitorSelectionEditable));
+        OnPropertyChanged(nameof(IsPowerPlanEditable));
+        OnPropertyChanged(nameof(IsPowerPlanSelectionEditable));
 
         RelayCommand.Refresh();
     }

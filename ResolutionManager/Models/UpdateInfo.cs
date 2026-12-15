@@ -5,5 +5,6 @@ public sealed record UpdateInfo(
     string LatestVersion,
     string TagName,
     string ReleaseUrl,
-    string? DownloadUrl,
+    string? InstallerUrl,
+    string? InstallerSha256Url,
     bool IsUpdateAvailable);

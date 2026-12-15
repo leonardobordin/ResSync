@@ -7,6 +7,15 @@ public interface IDisplayService
     /// <summary>Returns all monitors currently connected to the desktop.</summary>
     IReadOnlyList<DisplayMonitor> GetMonitors();
 
+    /// <summary>
+    /// Resolves a null/empty device name ("primary") to the explicit GDI name of the primary
+    /// monitor, so per-monitor operations never land on another monitor by accident.
+    /// </summary>
+    string? ResolveDeviceName(string? deviceName);
+
+    /// <summary>True when the NVIDIA driver can apply Digital Vibrance to this monitor.</summary>
+    bool SupportsVibrance(string? deviceName);
+
     /// <summary>Returns the available resolutions for the given device name (null = primary).</summary>
     IReadOnlyList<DisplayResolution> GetAvailableResolutions(string? deviceName);
 

@@ -855,6 +855,25 @@
                                               DisplayMemberPath="."
                                               IsEnabled="{Binding IsResolutionEditable}"/>
 
+                                    <!-- Power plans -->
+                                    <TextBlock Text="Plano de Energia ao Abrir" FontSize="11" Foreground="#555575"
+                                               Margin="0,14,0,5"/>
+                                    <ComboBox Style="{StaticResource CmbDark}"
+                                              ItemsSource="{Binding OpenPowerPlans}"
+                                              SelectedValuePath="Id"
+                                              DisplayMemberPath="Name"
+                                              SelectedValue="{Binding SelectedProfile.PowerPlanOnOpen}"
+                                              IsEnabled="{Binding IsPowerPlanSelectionEditable}"/>
+
+                                    <TextBlock Text="Plano de Energia ao Fechar" FontSize="11" Foreground="#555575"
+                                               Margin="0,14,0,5"/>
+                                    <ComboBox Style="{StaticResource CmbDark}"
+                                              ItemsSource="{Binding ClosePowerPlans}"
+                                              SelectedValuePath="Id"
+                                              DisplayMemberPath="Name"
+                                              SelectedValue="{Binding SelectedProfile.PowerPlanOnClose}"
+                                              IsEnabled="{Binding IsPowerPlanSelectionEditable}"/>
+
                                     <StackPanel>
                                         <StackPanel.Style>
                                             <Style TargetType="StackPanel">
@@ -866,6 +885,29 @@
                                                 </Style.Triggers>
                                             </Style>
                                         </StackPanel.Style>
+
+                                    <!-- Monitor affected by Digital Vibrance / Saturação Extra -->
+                                    <TextBlock Text="Monitor do Digital Vibrance" FontSize="11" Foreground="#555575"
+                                               Margin="0,14,0,5"/>
+                                    <ComboBox Style="{StaticResource CmbDark}"
+                                              ItemsSource="{Binding VibranceTargets}"
+                                              SelectedItem="{Binding SelectedVibranceTarget}"
+                                              DisplayMemberPath="."
+                                              IsEnabled="{Binding IsSaturationEditable}"/>
+                                    <TextBlock Text="{Binding VibranceMonitorNotice}"
+                                               TextWrapping="Wrap" FontSize="11"
+                                               Foreground="#FF8040" Margin="0,6,0,0">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock">
+                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding HasVibranceMonitorNotice}" Value="True">
+                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
 
                                     <!-- Digital Vibrance -->
                                     <Grid Margin="0,14,0,0">
@@ -1059,6 +1101,9 @@
                                                         <MenuItem Header="Apenas Saturação"
                                                                   Command="{Binding ApplySaturationCommand}"
                                                                   Style="{StaticResource NvidiaActionMenuItem}"/>
+                                                        <MenuItem Header="Apenas Plano de Energia"
+                                                                  Command="{Binding ApplyPowerPlanCommand}"
+                                                                  Style="{StaticResource ActionMenuItem}"/>
                                                     </ContextMenu>
                                                 </Button.ContextMenu>
                                             </Button>
@@ -1085,6 +1130,9 @@
                                                         <MenuItem Header="Apenas Saturação"
                                                                   Command="{Binding RevertSaturationCommand}"
                                                                   Style="{StaticResource NvidiaActionMenuItem}"/>
+                                                        <MenuItem Header="Apenas Plano de Energia"
+                                                                  Command="{Binding RevertPowerPlanCommand}"
+                                                                  Style="{StaticResource ActionMenuItem}"/>
                                                     </ContextMenu>
                                                 </Button.ContextMenu>
                                             </Button>
@@ -1115,13 +1163,17 @@
                                     BorderBrush="#161628" BorderThickness="1"
                                     CornerRadius="10" Padding="16,12"
                                     Visibility="{Binding SelectedProfile, Converter={StaticResource NullToVisible}}">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="&#x2139;" FontSize="16" Foreground="#00D4FF"
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="&#x2139;" FontSize="16" Foreground="#00D4FF"
                                                VerticalAlignment="Top" Margin="0,0,10,0"/>
-                                    <TextBlock TextWrapping="Wrap" FontSize="12"
+                                    <TextBlock Grid.Column="1" TextWrapping="Wrap" FontSize="12"
                                                Foreground="#444465" LineHeight="20">
-                                        <Run Text="O ResSync detecta quando o .exe selecionado abre e aplica resolução + vibrance no monitor escolhido."/>
-                                        <Run Text="Ao fechar o app, aplica a resolução de saída escolhida ou restaura a anterior."/>
+                                        <Run Text="O ResSync detecta quando o .exe selecionado abre e aplica resolução, plano de energia e vibrance nos monitores escolhidos."/>
+                                        <Run Text="Ao fechar o app, aplica a resolução e o plano de energia de saída escolhidos ou restaura os anteriores."/>
                                         <LineBreak/>
                                         <Run Text="Digital Vibrance altera a mesma configuração do Painel de Controle NVIDIA — requer GPU NVIDIA."
                                              Foreground="#333355"/>
@@ -1129,7 +1181,7 @@
                                         <Run Text="Saturação Extra soma um reforço ao Digital Vibrance NVIDIA, respeitando o limite real do driver."
                                               Foreground="#333355"/>
                                     </TextBlock>
-                                </StackPanel>
+                                </Grid>
                             </Border>
 
                         </StackPanel>

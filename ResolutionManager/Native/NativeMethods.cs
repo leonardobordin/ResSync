@@ -69,8 +69,126 @@ public struct RAMP
     public ushort[] Blue;
 }
 
+// ── CCD (QueryDisplayConfig) structures ───────────────────────────────────────
+// Used to map each GDI source (\\.\DISPLAYn) to its physical monitor target.
+
+[StructLayout(LayoutKind.Sequential)]
+public struct LUID
+{
+    public uint LowPart;
+    public int HighPart;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public struct DISPLAYCONFIG_RATIONAL
+{
+    public uint Numerator;
+    public uint Denominator;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public struct DISPLAYCONFIG_PATH_SOURCE_INFO
+{
+    public LUID adapterId;
+    public uint id;
+    public uint modeInfoIdx;
+    public uint statusFlags;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public struct DISPLAYCONFIG_PATH_TARGET_INFO
+{
+    public LUID adapterId;
+    public uint id;
+    public uint modeInfoIdx;
+    public int outputTechnology;
+    public int rotation;
+    public int scaling;
+    public DISPLAYCONFIG_RATIONAL refreshRate;
+    public int scanLineOrdering;
+    public int targetAvailable;
+    public uint statusFlags;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public struct DISPLAYCONFIG_PATH_INFO
+{
+    public DISPLAYCONFIG_PATH_SOURCE_INFO sourceInfo;
+    public DISPLAYCONFIG_PATH_TARGET_INFO targetInfo;
+    public uint flags;
+}
+
+/// <summary>
+/// DISPLAYCONFIG_MODE_INFO is a 64-byte struct with a union payload. The mode data is
+/// not needed here, so only the size is reproduced.
+/// </summary>
+[StructLayout(LayoutKind.Sequential, Size = 64)]
+public struct DISPLAYCONFIG_MODE_INFO
+{
+    public uint infoType;
+    public uint id;
+    public LUID adapterId;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public struct DISPLAYCONFIG_DEVICE_INFO_HEADER
+{
+    public int type;
+    public int size;
+    public LUID adapterId;
+    public uint id;
+}
+
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+public struct DISPLAYCONFIG_SOURCE_DEVICE_NAME
+{
+    public DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+    public string viewGdiDeviceName;
+}
+
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+public struct DISPLAYCONFIG_TARGET_DEVICE_NAME
+{
+    public DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+    public uint flags;
+    public int outputTechnology;
+    public ushort edidManufactureId;
+    public ushort edidProductCodeId;
+    public uint connectorInstance;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)]
+    public string monitorFriendlyDeviceName;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+    public string monitorDevicePath;
+}
+
 public static class NativeMethods
 {
+    // CCD constants
+    public const uint QDC_ONLY_ACTIVE_PATHS = 0x00000002;
+    public const int DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME = 1;
+    public const int DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2;
+    public const int ERROR_SUCCESS = 0;
+
+    [DllImport("user32.dll")]
+    public static extern int GetDisplayConfigBufferSizes(
+        uint flags, out uint numPathArrayElements, out uint numModeInfoArrayElements);
+
+    [DllImport("user32.dll")]
+    public static extern int QueryDisplayConfig(
+        uint flags,
+        ref uint numPathArrayElements,
+        [Out] DISPLAYCONFIG_PATH_INFO[] pathInfoArray,
+        ref uint numModeInfoArrayElements,
+        [Out] DISPLAYCONFIG_MODE_INFO[] modeInfoArray,
+        IntPtr currentTopologyId);
+
+    [DllImport("user32.dll", EntryPoint = "DisplayConfigGetDeviceInfo")]
+    public static extern int DisplayConfigGetSourceName(ref DISPLAYCONFIG_SOURCE_DEVICE_NAME requestPacket);
+
+    [DllImport("user32.dll", EntryPoint = "DisplayConfigGetDeviceInfo")]
+    public static extern int DisplayConfigGetTargetName(ref DISPLAYCONFIG_TARGET_DEVICE_NAME requestPacket);
+
     // Display settings flags
     public const int ENUM_CURRENT_SETTINGS  = -1;
     public const int CDS_UPDATEREGISTRY     = 0x00000001;

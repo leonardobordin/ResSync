@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   build-release:
-    name: Build Windows x64 and create release
+    name: Build Windows x64, installer and release
     runs-on: windows-latest
 
     env:
@@ -67,12 +67,22 @@ jobs:
           -p:InformationalVersion=${{ steps.version.outputs.tag }}+${{ github.sha }}
           -o $env:PUBLISH_DIR
 
-      - name: Pack release asset
+      # The installer is also the updater: ResSync downloads "ResSync-Setup.exe" from the latest
+      # release and runs it silently, and the same file installs ResSync from scratch.
+      - name: Build installer
+        id: installer
+        shell: pwsh
+        run: >
+          ./installer/build-installer.ps1
+          -Version ${{ steps.version.outputs.version }}
+          -SkipPublish
+          -PublishDir $env:PUBLISH_DIR
+          -OutputDir $env:ARTIFACTS_DIR
+
+      - name: Pack portable zip
         id: pack
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path $env:ARTIFACTS_DIR | Out-Null
-
           $zipName = "${{ steps.version.outputs.zip }}"
           $zipPath = Join-Path $env:ARTIFACTS_DIR $zipName
           $shaPath = "$zipPath.sha256"
@@ -94,6 +104,8 @@ jobs:
         with:
           name: ResSync-win-x64
           path: |
+            ${{ steps.installer.outputs.setup_path }}
+            ${{ steps.installer.outputs.setup_sha_path }}
             ${{ steps.pack.outputs.zip_path }}
             ${{ steps.pack.outputs.sha_path }}
 
@@ -111,10 +123,16 @@ jobs:
           - Runtime: win-x64
           - Publicacao: self-contained
 
-          Baixe o ZIP, extraia a pasta e execute ResSync.exe.
+          **Instalar / atualizar:** baixe e execute ``ResSync-Setup.exe``. O mesmo instalador instala o ResSync
+          pela primeira vez e atualiza uma instalacao existente (perfis e configuracoes sao mantidos).
+          O proprio ResSync tambem baixa e executa este instalador quando encontra uma versao nova.
+
+          Alternativa portatil: baixe o ZIP, extraia a pasta e execute ResSync.exe.
           "@ | Set-Content -Path $notesPath -Encoding UTF8
 
           gh release create "${{ steps.version.outputs.tag }}" `
+            "${{ steps.installer.outputs.setup_path }}" `
+            "${{ steps.installer.outputs.setup_sha_path }}" `
             "${{ steps.pack.outputs.zip_path }}" `
             "${{ steps.pack.outputs.sha_path }}" `
             --title "${{ steps.version.outputs.name }}" `

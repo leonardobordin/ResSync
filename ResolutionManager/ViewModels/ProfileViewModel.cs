@@ -129,6 +129,63 @@ public sealed class ProfileViewModel : BaseViewModel
         }
     }
 
+
+    // ── Digital Vibrance monitor ───────────────────────────────────────────────
+
+    public VibranceTargetMode VibranceTargetMode
+    {
+        get => _model.VibranceTargetMode;
+        set { _model.VibranceTargetMode = value; OnPropertyChanged(); }
+    }
+
+    public string? VibranceMonitorDeviceName
+    {
+        get => _model.VibranceMonitorDeviceName;
+        set { _model.VibranceMonitorDeviceName = value; OnPropertyChanged(); }
+    }
+
+    public string? VibranceMonitorStableId
+    {
+        get => _model.VibranceMonitorStableId;
+        set { _model.VibranceMonitorStableId = value; OnPropertyChanged(); }
+    }
+
+    // ── Power plans ────────────────────────────────────────────────────────────
+    // The pickers bind SelectedValue to these. "" is the "no plan" entry; null (which a
+    // ComboBox publishes while its items are being rebuilt) is ignored so it cannot
+    // wipe the saved choice.
+
+    /// <summary>Power plan GUID applied when the app opens ("" = do not change).</summary>
+    public string PowerPlanOnOpen
+    {
+        get => _model.PowerPlanOnOpen ?? string.Empty;
+        set
+        {
+            if (value is null) return;
+            _model.PowerPlanOnOpen = string.IsNullOrWhiteSpace(value) ? null : value;
+            OnPropertyChanged();
+        }
+    }
+
+    /// <summary>Power plan GUID applied when the app closes ("" = restore the previous plan).</summary>
+    public string PowerPlanOnClose
+    {
+        get => _model.PowerPlanOnClose ?? string.Empty;
+        set
+        {
+            if (value is null) return;
+            _model.PowerPlanOnClose = string.IsNullOrWhiteSpace(value) ? null : value;
+            OnPropertyChanged();
+        }
+    }
+
+    /// <summary>Re-publishes the power plan selections (after the plan lists were rebuilt).</summary>
+    public void RaisePowerPlansChanged()
+    {
+        OnPropertyChanged(nameof(PowerPlanOnOpen));
+        OnPropertyChanged(nameof(PowerPlanOnClose));
+    }
+
     public bool IsEnabled
     {
         get => _model.IsEnabled;

@@ -30,7 +30,10 @@ public sealed class DisplayService : IDisplayService
     public IReadOnlyList<DisplayMonitor> GetMonitors()
     {
         var monitors = new List<DisplayMonitor>();
-        var wmiMonitorNames = GetWmiMonitorNamesByHardwareId();
+        // WMI is slow; it is only queried when the display config has no usable monitor name.
+        var wmiMonitorNames = new Lazy<Dictionary<string, string>>(GetWmiMonitorNamesByHardwareId);
+        // GDI name (\\.\DISPLAYn) → physical monitor target, straight from the display config.
+        var ccdTargets = QueryCcdTargets();
 
         for (uint i = 0; ; i++)
         {
@@ -41,25 +44,170 @@ public sealed class DisplayService : IDisplayService
             if ((device.StateFlags & NativeMethods.DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0)
                 continue;
 
-            // Query the monitor attached to this adapter for a friendly name and stable identity.
+            // Legacy identity (EnumDisplayDevices) — kept so profiles saved by older
+            // versions still resolve to the right monitor.
             var monitor = NewDisplayDevice();
-            string description = device.DeviceString;
-            string stableId = BuildStableMonitorId(device);
-            if (NativeMethods.EnumDisplayDevices(device.DeviceName, 0, ref monitor, 0))
+            bool hasMonitor = NativeMethods.EnumDisplayDevices(device.DeviceName, 0, ref monitor, 0);
+            string legacyId = BuildStableMonitorId(device);
+            if (hasMonitor && BuildStableMonitorId(monitor) is { Length: > 0 } monitorId)
+                legacyId = monitorId;
+
+            // Preferred identity + name: display config (CCD) data for this exact source.
+            string stableId = legacyId;
+            string? description = null;
+            if (ccdTargets.TryGetValue(device.DeviceName, out CcdTarget? target))
             {
-                description = ResolveMonitorDescription(monitor, device.DeviceString, wmiMonitorNames);
-                stableId = BuildStableMonitorId(monitor) ?? stableId;
+                string? ccdId = NormalizeMonitorIdentity(target.DevicePath);
+                if (!string.IsNullOrEmpty(ccdId))
+                    stableId = ccdId;
+
+                if (IsUsableMonitorName(target.FriendlyName))
+                    description = target.FriendlyName;
             }
+
+            description ??= hasMonitor
+                ? ResolveMonitorDescription(monitor, device.DeviceString, wmiMonitorNames.Value)
+                : device.DeviceString;
+
+            DisplayResolution current = GetCurrentResolution(device.DeviceName);
 
             monitors.Add(new DisplayMonitor
             {
-                DeviceName  = device.DeviceName,
-                Description = description,
-                StableId    = stableId,
-                IsPrimary   = (device.StateFlags & NativeMethods.DISPLAY_DEVICE_PRIMARY_DEVICE) != 0
+                DeviceName     = device.DeviceName,
+                Description    = description,
+                StableId       = stableId,
+                LegacyStableId = legacyId,
+                Width          = current.Width,
+                Height         = current.Height,
+                IsPrimary      = (device.StateFlags & NativeMethods.DISPLAY_DEVICE_PRIMARY_DEVICE) != 0
             });
         }
-        return monitors;
+
+        // Windows can enumerate adapters in an order that differs from the DISPLAYn numbers.
+        return monitors
+            .OrderBy(m => ParseDisplayNumber(m.DeviceName))
+            .ThenBy(m => m.DeviceName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    /// <summary>
+    /// Returns the GDI device name that should be used for a monitor operation. A null/empty
+    /// name means "primary monitor", which is resolved to its explicit \\.\DISPLAYn name so
+    /// that NvAPI and gamma calls never silently land on another monitor.
+    /// </summary>
+    public string? ResolveDeviceName(string? deviceName)
+    {
+        if (!string.IsNullOrWhiteSpace(deviceName))
+            return deviceName;
+
+        for (uint i = 0; ; i++)
+        {
+            var device = NewDisplayDevice();
+            if (!NativeMethods.EnumDisplayDevices(null, i, ref device, 0))
+                return null;
+
+            if ((device.StateFlags & NativeMethods.DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0
+                && (device.StateFlags & NativeMethods.DISPLAY_DEVICE_PRIMARY_DEVICE) != 0)
+            {
+                return device.DeviceName;
+            }
+        }
+    }
+
+    private static int ParseDisplayNumber(string deviceName)
+    {
+        const string prefix = @"\\.\DISPLAY";
+        return deviceName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+               && int.TryParse(deviceName[prefix.Length..], out int number)
+            ? number
+            : int.MaxValue;
+    }
+
+    private sealed record CcdTarget(string DevicePath, string? FriendlyName);
+
+    /// <summary>
+    /// Queries the active display paths (QueryDisplayConfig) and returns, for every GDI source
+    /// name, the physical monitor target connected to it (device path + EDID friendly name).
+    /// The device path embeds the output's target id, so identical monitors stay distinct.
+    /// </summary>
+    private static Dictionary<string, CcdTarget> QueryCcdTargets()
+    {
+        var result = new Dictionary<string, CcdTarget>(StringComparer.OrdinalIgnoreCase);
+
+        try
+        {
+            // The topology can change between the size query and the data query; retry a few times.
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                int rc = NativeMethods.GetDisplayConfigBufferSizes(
+                    NativeMethods.QDC_ONLY_ACTIVE_PATHS, out uint pathCount, out uint modeCount);
+                if (rc != NativeMethods.ERROR_SUCCESS)
+                    return result;
+
+                var paths = new DISPLAYCONFIG_PATH_INFO[pathCount];
+                var modes = new DISPLAYCONFIG_MODE_INFO[modeCount];
+                rc = NativeMethods.QueryDisplayConfig(
+                    NativeMethods.QDC_ONLY_ACTIVE_PATHS, ref pathCount, paths, ref modeCount, modes, IntPtr.Zero);
+
+                if (rc == 122) // ERROR_INSUFFICIENT_BUFFER
+                    continue;
+                if (rc != NativeMethods.ERROR_SUCCESS)
+                {
+                    AppLogger.Warn($"QueryDisplayConfig failed: {rc}");
+                    return result;
+                }
+
+                for (int i = 0; i < pathCount; i++)
+                {
+                    DISPLAYCONFIG_PATH_INFO path = paths[i];
+
+                    var source = new DISPLAYCONFIG_SOURCE_DEVICE_NAME
+                    {
+                        header = new DISPLAYCONFIG_DEVICE_INFO_HEADER
+                        {
+                            type = NativeMethods.DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                            size = Marshal.SizeOf<DISPLAYCONFIG_SOURCE_DEVICE_NAME>(),
+                            adapterId = path.sourceInfo.adapterId,
+                            id = path.sourceInfo.id
+                        }
+                    };
+                    if (NativeMethods.DisplayConfigGetSourceName(ref source) != NativeMethods.ERROR_SUCCESS
+                        || string.IsNullOrWhiteSpace(source.viewGdiDeviceName))
+                    {
+                        continue;
+                    }
+
+                    var target = new DISPLAYCONFIG_TARGET_DEVICE_NAME
+                    {
+                        header = new DISPLAYCONFIG_DEVICE_INFO_HEADER
+                        {
+                            type = NativeMethods.DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                            size = Marshal.SizeOf<DISPLAYCONFIG_TARGET_DEVICE_NAME>(),
+                            adapterId = path.targetInfo.adapterId,
+                            id = path.targetInfo.id
+                        }
+                    };
+                    if (NativeMethods.DisplayConfigGetTargetName(ref target) != NativeMethods.ERROR_SUCCESS
+                        || string.IsNullOrWhiteSpace(target.monitorDevicePath))
+                    {
+                        continue;
+                    }
+
+                    // Cloned displays share a source; the first path wins.
+                    result.TryAdd(
+                        source.viewGdiDeviceName,
+                        new CcdTarget(target.monitorDevicePath, target.monitorFriendlyDeviceName?.Trim()));
+                }
+
+                return result;
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn($"Could not query display config: {ex.Message}");
+        }
+
+        return result;
     }
 
     private static string BuildStableMonitorId(DISPLAY_DEVICE displayDevice)
@@ -407,6 +555,7 @@ public sealed class DisplayService : IDisplayService
     /// </summary>
     public bool SetVibrance(string? deviceName, int percent)
     {
+        deviceName = ResolveDeviceName(deviceName);
         if (!NvApiService.IsAvailable) return false;
 
         percent = Math.Clamp(percent, 0, 100);
@@ -424,8 +573,13 @@ public sealed class DisplayService : IDisplayService
         return ok;
     }
 
+
+    public bool SupportsVibrance(string? deviceName)
+        => NvApiService.IsAvailable && NvApiService.SupportsMonitor(ResolveDeviceName(deviceName));
+
     public int? GetCurrentVibrance(string? deviceName)
     {
+        deviceName = ResolveDeviceName(deviceName);
         if (!NvApiService.IsAvailable) return null;
 
         int percent = NvApiService.GetCurrentPercent(deviceName);
@@ -434,6 +588,7 @@ public sealed class DisplayService : IDisplayService
 
     public int? GetCurrentVibranceRawLevel(string? deviceName)
     {
+        deviceName = ResolveDeviceName(deviceName);
         if (!NvApiService.IsAvailable) return null;
 
         int level = NvApiService.GetCurrentLevel(deviceName);
@@ -442,6 +597,7 @@ public sealed class DisplayService : IDisplayService
 
     public bool RestoreVibrance(string? deviceName)
     {
+        deviceName = ResolveDeviceName(deviceName);
         string key = NormaliseKey(deviceName);
 
         if (!_nvDvcActive.Contains(key) || !_savedNvDvc.TryGetValue(key, out int savedRawLevel))
@@ -457,7 +613,7 @@ public sealed class DisplayService : IDisplayService
     }
 
     public bool RestoreVibranceLevel(string? deviceName, int rawLevel)
-        => NvApiService.IsAvailable && NvApiService.RestoreToLevel(deviceName, rawLevel);
+        => NvApiService.IsAvailable && NvApiService.RestoreToLevel(ResolveDeviceName(deviceName), rawLevel);
 
     // ── Extra Saturation via GDI gamma ramp ──────────────────────────────────
 
@@ -468,6 +624,7 @@ public sealed class DisplayService : IDisplayService
     /// </summary>
     public bool SetExtraSaturation(string? deviceName, int percent)
     {
+        deviceName = ResolveDeviceName(deviceName);
         if (!NvApiService.IsAvailable) return false;
 
         percent = Math.Clamp(percent, 0, 100);
@@ -499,6 +656,7 @@ public sealed class DisplayService : IDisplayService
 
     public bool RestoreExtraSaturation(string? deviceName)
     {
+        deviceName = ResolveDeviceName(deviceName);
         string key = NormaliseKey(deviceName);
         if (!_satActive.Contains(key)) return false;
 
@@ -526,14 +684,14 @@ public sealed class DisplayService : IDisplayService
     }
 
     public bool ResetExtraSaturation(string? deviceName)
-        => WithMonitorDC(deviceName, hDc =>
+        => WithMonitorDC(ResolveDeviceName(deviceName), hDc =>
         {
             var ramp = BuildLinearRamp();
             return NativeMethods.SetDeviceGammaRamp(hDc, ref ramp);
         });
 
     public bool IsExtraSaturationActive(string? deviceName)
-        => WithMonitorDC(deviceName, hDc =>
+        => WithMonitorDC(ResolveDeviceName(deviceName), hDc =>
         {
             var ramp = new RAMP
             {
